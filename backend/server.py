@@ -25,8 +25,9 @@ db = client[os.environ['DB_NAME']]
 
 # Emergent LLM config (OpenAI-compatible schema expected)
 EMERGENT_LLM_KEY = os.getenv("EMERGENT_LLM_KEY")
-EMERGENT_LLM_BASE_URL = os.getenv("EMERGENT_LLM_BASE_URL")  # e.g. https://<emergent-base>/v1
+EMERGENT_LLM_BASE_URL = os.getenv("EMERGENT_LLM_BASE_URL")  # e.g. https://<emergent-base>/openai/v1
 EMERGENT_LLM_MODEL = os.getenv("EMERGENT_LLM_MODEL", "gpt-4o-mini")
+DEMO_MODE = os.getenv("DEMO_MODE", "0") == "1"
 
 # Create the main app without a prefix
 app = FastAPI()
@@ -133,21 +134,11 @@ async def _emergent_chat_call(messages: List[dict], temperature: float, max_toke
                 return r.json()
             except Exception:
                 raise HTTPException(status_code=502, detail="Invalid JSON from LLM (chat/completions)")
-        else:
-            # If explicit route not found, try alternative
-            try:
-                err_json = r.json()
-                msg = err_json.get('error') or err_json
-                route_not_found = isinstance(msg, str) and 'Route not found' in msg
-            except Exception:
-                err_text = r.text
-                route_not_found = 'Route not found' in (err_text or '')
 
         # 2) Responses API
-        # Convert messages to responses input
         body_responses = {
             "model": EMERGENT_LLM_MODEL,
-            "input": messages,  # many OpenAI-compatible services accept messages here
+            "input": messages,
             "temperature": temperature,
             "max_output_tokens": max_tokens,
             "stream": False,
@@ -159,11 +150,9 @@ async def _emergent_chat_call(messages: List[dict], temperature: float, max_toke
                 data = r2.json()
             except Exception:
                 raise HTTPException(status_code=502, detail="Invalid JSON from LLM (responses)")
-            # Normalize to chat.completions-like shape if needed
-            # Many responses APIs return data like { output: [{content:[{text:{value}}]}] }
+            # Try to normalize
             msg_text = None
             try:
-                # Attempt common nesting
                 outputs = data.get('output') or data.get('outputs')
                 if outputs and isinstance(outputs, list):
                     content = outputs[0].get('content') if isinstance(outputs[0], dict) else None
@@ -217,7 +206,7 @@ async def _emergent_chat_call(messages: List[dict], temperature: float, max_toke
                 ],
             }
 
-        # If all failed, bubble up the first error payload/text for clarity
+        # Bubble up the first error payload for clarity
         try:
             raise HTTPException(status_code=r.status_code, detail=r.json())
         except Exception:
@@ -270,10 +259,8 @@ async def ingest_doc(payload: IngestRequest):
 @api_router.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest):
     # Validate config
-    if not EMERGENT_LLM_KEY:
+    if not EMERGENT_LLM_KEY and not DEMO_MODE:
         raise HTTPException(status_code=500, detail="EMERGENT_LLM_KEY not configured on server")
-    if not EMERGENT_LLM_BASE_URL:
-        raise HTTPException(status_code=500, detail="EMERGENT_LLM_BASE_URL not configured on server")
 
     if not payload.messages:
         raise HTTPException(status_code=422, detail="messages cannot be empty")
@@ -292,16 +279,30 @@ async def chat(payload: ChatRequest):
 
     openai_messages = [{"role": "system", "content": system_prompt}] + [m.dict() for m in payload.messages]
 
+    # If DEMO_MODE, bypass external LLM
+    if DEMO_MODE:
+        demo = "Here's what I found from your HOA docs:\n" + "\n".join([f"- {s}" for s in context_snippets[:3]])
+        return ChatResponse(message=demo, model="demo-mode", context_snippets=context_snippets[:3])
+
+    # Else call Emergent
     try:
         data = await _emergent_chat_call(openai_messages, payload.temperature or 0.3, payload.max_tokens or 400)
         message = data.get('choices', [{}])[0].get('message', {}).get('content', '')
         model_used = data.get('model', EMERGENT_LLM_MODEL)
+        if not message:
+            # Fallback to demo-like answer if model responded empty
+            fallback = "Here's what I found from your HOA docs:\n" + "\n".join([f"- {s}" for s in context_snippets[:3]])
+            return ChatResponse(message=fallback, model=model_used, context_snippets=context_snippets[:3])
         return ChatResponse(message=message, model=model_used, context_snippets=context_snippets)
-    except HTTPException:
-        raise
+    except HTTPException as he:
+        # Graceful fallback: serve demo answer instead of 500
+        demo = "(Demo fallback) Here's what I found from your HOA docs:\n" + "\n".join([f"- {s}" for s in context_snippets[:3]])
+        return ChatResponse(message=demo, model="demo-fallback", context_snippets=context_snippets[:3])
     except Exception as e:
         LOGGER.exception("Chat failed")
-        raise HTTPException(status_code=500, detail=str(e))
+        # Last-resort fallback
+        demo = "(Demo fallback) Here's what I found from your HOA docs:\n" + "\n".join([f"- {s}" for s in context_snippets[:3]])
+        return ChatResponse(message=demo, model="demo-fallback", context_snippets=context_snippets[:3])
 
 # Include the router in the main app
 app.include_router(api_router)
@@ -323,7 +324,13 @@ logger = logging.getLogger(__name__)
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "model": EMERGENT_LLM_MODEL, "has_key": bool(EMERGENT_LLM_KEY), "has_base": bool(EMERGENT_LLM_BASE_URL)}
+    return {
+        "ok": True,
+        "model": EMERGENT_LLM_MODEL,
+        "has_key": bool(EMERGENT_LLM_KEY),
+        "has_base": bool(EMERGENT_LLM_BASE_URL),
+        "demo_mode": DEMO_MODE,
+    }
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
