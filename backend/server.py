@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException, Body
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -6,10 +6,14 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field
-from typing import List
+from typing import List, Optional, Dict, Any
 import uuid
 from datetime import datetime
-
+import httpx
+from docx import Document
+import tempfile
+import requests
+import re
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -18,6 +22,14 @@ load_dotenv(ROOT_DIR / '.env')
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
+
+# OpenAI / Emergent LLM config
+EMERGENT_LLM_KEY = os.getenv("EMERGENT_LLM_KEY")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+OPENAI_API_BASE = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
+if not EMERGENT_LLM_KEY:
+    # Do not crash app, but log error. Some environments inject key at runtime.
+    print("[WARN] EMERGENT_LLM_KEY is not set. /api/chat will fail until provided.")
 
 # Create the main app without a prefix
 app = FastAPI()
@@ -35,7 +47,61 @@ class StatusCheck(BaseModel):
 class StatusCheckCreate(BaseModel):
     client_name: str
 
-# Add your routes to the router instead of directly to app
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+class ChatRequest(BaseModel):
+    messages: List[ChatMessage]
+    stream: Optional[bool] = False
+    temperature: Optional[float] = 0.3
+    max_tokens: Optional[int] = 400
+
+class ChatResponse(BaseModel):
+    message: str
+    model: str
+    context_snippets: Optional[List[str]] = None
+
+class IngestRequest(BaseModel):
+    url: str
+    source: Optional[str] = None
+
+# Utilities
+LOGGER = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+def _simple_chunk_text(text: str, max_len: int = 800) -> List[str]:
+    text = re.sub(r"\s+", " ", text).strip()
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = min(start + max_len, len(text))
+        # try to cut on sentence boundary
+        period = text.rfind('. ', start, end)
+        if period == -1 or period <= start + 100:
+            cut = end
+        else:
+            cut = period + 1
+        chunks.append(text[start:cut].strip())
+        start = cut
+    return [c for c in chunks if c]
+
+async def _build_context(last_user_msg: str, k: int = 5) -> List[str]:
+    # naive keyword scoring from stored kb chunks
+    words = set([w.lower() for w in re.findall(r"[a-zA-Z0-9]+", last_user_msg)])
+    cursor = db.kb_chunks.find({}, {"text": 1}).limit(1000)
+    items = await cursor.to_list(length=1000)
+    scored = []
+    for it in items:
+        t = it.get("text", "")
+        t_words = set([w.lower() for w in re.findall(r"[a-zA-Z0-9]+", t)])
+        score = len(words.intersection(t_words))
+        if score > 0:
+            scored.append((score, t))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [t for _, t in scored[:k]]
+
+# Routes
 @api_router.get("/")
 async def root():
     return {"message": "Hello World"}
@@ -51,6 +117,89 @@ async def create_status_check(input: StatusCheckCreate):
 async def get_status_checks():
     status_checks = await db.status_checks.find().to_list(1000)
     return [StatusCheck(**status_check) for status_check in status_checks]
+
+@api_router.post("/ingest")
+async def ingest_doc(payload: IngestRequest):
+    """
+    Download a .docx file from URL, extract text, split into chunks and store in MongoDB.
+    """
+    url = payload.url
+    source = payload.source or url
+    try:
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.docx') as tmp:
+            tmp.write(resp.content)
+            tmp_path = tmp.name
+        doc = Document(tmp_path)
+        paragraphs = [p.text for p in doc.paragraphs if p.text and p.text.strip()]
+        full_text = "\n".join(paragraphs)
+        chunks = _simple_chunk_text(full_text, max_len=900)
+        # clear existing for this source
+        await db.kb_chunks.delete_many({"source": source})
+        docs = [{"text": c, "source": source, "createdAt": datetime.utcnow()} for c in chunks]
+        if docs:
+            await db.kb_chunks.insert_many(docs)
+        return {"ok": True, "chunks": len(docs)}
+    except Exception as e:
+        LOGGER.exception("Ingest failed")
+        raise HTTPException(status_code=400, detail=str(e))
+
+@api_router.post("/chat", response_model=ChatResponse)
+async def chat(payload: ChatRequest):
+    if not EMERGENT_LLM_KEY:
+        raise HTTPException(status_code=500, detail="EMERGENT_LLM_KEY not configured on server")
+
+    if not payload.messages:
+        raise HTTPException(status_code=422, detail="messages cannot be empty")
+
+    user_msgs = [m for m in payload.messages if m.role == 'user']
+    last_user = user_msgs[-1].content if user_msgs else payload.messages[-1].content
+
+    context_snippets: List[str] = await _build_context(last_user)
+
+    system_prompt = (
+        "You are Haply Bot, an AI assistant for Homeowners and HOA boards. "
+        "Use the provided context to answer precisely. If the answer isn't in the context, say you don't know.\n\n"
+        f"Context:\n{os.linesep.join(['- ' + s for s in context_snippets])}\n\n"
+        "Answer user clearly and concisely."
+    )
+
+    openai_messages = [{"role": "system", "content": system_prompt}] + [m.dict() for m in payload.messages]
+
+    body = {
+        "model": OPENAI_MODEL,
+        "messages": openai_messages,
+        "temperature": payload.temperature or 0.3,
+        "max_tokens": payload.max_tokens or 400,
+        "stream": False
+    }
+
+    headers = {
+        "Authorization": f"Bearer {EMERGENT_LLM_KEY}",
+        "Content-Type": "application/json"
+    }
+
+    url = f"{OPENAI_API_BASE}/chat/completions"
+
+    try:
+        async with httpx.AsyncClient(timeout=60) as client_http:
+            r = await client_http.post(url, headers=headers, json=body)
+            if r.status_code >= 400:
+                try:
+                    err = r.json()
+                except Exception:
+                    err = {"error": r.text}
+                raise HTTPException(status_code=500, detail=err)
+            data = r.json()
+            message = data.get('choices', [{}])[0].get('message', {}).get('content', '')
+            model_used = data.get('model', OPENAI_MODEL)
+            return ChatResponse(message=message, model=model_used, context_snippets=context_snippets)
+    except HTTPException:
+        raise
+    except Exception as e:
+        LOGGER.exception("Chat failed")
+        raise HTTPException(status_code=500, detail=str(e))
 
 # Include the router in the main app
 app.include_router(api_router)
@@ -69,6 +218,10 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+@app.get("/health")
+async def health():
+    return {"ok": True, "model": OPENAI_MODEL, "has_key": bool(EMERGENT_LLM_KEY)}
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
