@@ -84,26 +84,7 @@ class BackendTester:
                             "'has_key' field should be boolean", data)
                 return False
                 
-            # Check CORS headers
-            cors_headers = {
-                "access-control-allow-origin": "*",
-                "access-control-allow-methods": "*",
-                "access-control-allow-headers": "*"
-            }
-            
-            missing_cors = []
-            for header, expected_value in cors_headers.items():
-                actual_value = response.headers.get(header, "").lower()
-                if expected_value == "*" and "*" not in actual_value:
-                    missing_cors.append(header)
-                    
-            if missing_cors:
-                self.log_test("Health Endpoint - CORS Headers", False, 
-                            f"Missing or incorrect CORS headers: {missing_cors}")
-            else:
-                self.log_test("Health Endpoint - CORS Headers", True, 
-                            "All CORS headers present and correct")
-                
+            # Check CORS headers are handled by separate test
             self.log_test("Health Endpoint - Complete", True, 
                         "All checks passed", data)
             return True
