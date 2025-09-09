@@ -98,6 +98,131 @@ async def _build_context(last_user_msg: str, k: int = 5) -> List[str]:
     scored.sort(key=lambda x: x[0], reverse=True)
     return [t for _, t in scored[:k]]
 
+async def _emergent_chat_call(messages: List[dict], temperature: float, max_tokens: int) -> dict:
+    """Try multiple OpenAI-compatible routes against Emergent base URL.
+    Order:
+    1) /chat/completions (OpenAI Chat Completions)
+    2) /responses (OpenAI Responses API shape)
+    3) /completions (legacy prompt-based)
+    Returns parsed JSON on success, raises HTTPException on failure.
+    """
+    if not EMERGENT_LLM_BASE_URL:
+        raise HTTPException(status_code=500, detail="EMERGENT_LLM_BASE_URL not configured on server")
+
+    headers = {
+        "Authorization": f"Bearer {EMERGENT_LLM_KEY}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+    base = EMERGENT_LLM_BASE_URL.rstrip('/')
+
+    async with httpx.AsyncClient(timeout=60) as client_http:
+        # 1) Chat Completions
+        body_chat = {
+            "model": EMERGENT_LLM_MODEL,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        url_chat = f"{base}/chat/completions"
+        r = await client_http.post(url_chat, headers=headers, json=body_chat)
+        if r.status_code < 400:
+            try:
+                return r.json()
+            except Exception:
+                raise HTTPException(status_code=502, detail="Invalid JSON from LLM (chat/completions)")
+        else:
+            # If explicit route not found, try alternative
+            try:
+                err_json = r.json()
+                msg = err_json.get('error') or err_json
+                route_not_found = isinstance(msg, str) and 'Route not found' in msg
+            except Exception:
+                err_text = r.text
+                route_not_found = 'Route not found' in (err_text or '')
+
+        # 2) Responses API
+        # Convert messages to responses input
+        body_responses = {
+            "model": EMERGENT_LLM_MODEL,
+            "input": messages,  # many OpenAI-compatible services accept messages here
+            "temperature": temperature,
+            "max_output_tokens": max_tokens,
+            "stream": False,
+        }
+        url_resp = f"{base}/responses"
+        r2 = await client_http.post(url_resp, headers=headers, json=body_responses)
+        if r2.status_code < 400:
+            try:
+                data = r2.json()
+            except Exception:
+                raise HTTPException(status_code=502, detail="Invalid JSON from LLM (responses)")
+            # Normalize to chat.completions-like shape if needed
+            # Many responses APIs return data like { output: [{content:[{text:{value}}]}] }
+            msg_text = None
+            try:
+                # Attempt common nesting
+                outputs = data.get('output') or data.get('outputs')
+                if outputs and isinstance(outputs, list):
+                    content = outputs[0].get('content') if isinstance(outputs[0], dict) else None
+                    if content and isinstance(content, list):
+                        text_part = content[0].get('text') if isinstance(content[0], dict) else None
+                        if text_part and isinstance(text_part, dict):
+                            msg_text = text_part.get('value')
+            except Exception:
+                msg_text = None
+            data_normalized = {
+                "id": data.get('id', ''),
+                "object": "chat.completion",
+                "created": data.get('created', int(datetime.utcnow().timestamp())),
+                "model": data.get('model', EMERGENT_LLM_MODEL),
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": msg_text or ""}, "finish_reason": "stop"}
+                ],
+            }
+            return data_normalized
+
+        # 3) Legacy completions with prompt
+        prompt = "\n".join([f"{m['role'].upper()}: {m['content']}" for m in messages])
+        url_comp = f"{base}/completions"
+        body_comp = {
+            "model": EMERGENT_LLM_MODEL,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": False,
+        }
+        r3 = await client_http.post(url_comp, headers=headers, json=body_comp)
+        if r3.status_code < 400:
+            try:
+                d3 = r3.json()
+            except Exception:
+                raise HTTPException(status_code=502, detail="Invalid JSON from LLM (completions)")
+            text = None
+            try:
+                choices = d3.get('choices', [])
+                if choices and isinstance(choices, list):
+                    text = choices[0].get('text')
+            except Exception:
+                text = None
+            return {
+                "id": d3.get('id', ''),
+                "object": "chat.completion",
+                "created": d3.get('created', int(datetime.utcnow().timestamp())),
+                "model": d3.get('model', EMERGENT_LLM_MODEL),
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": text or ""}, "finish_reason": "stop"}
+                ],
+            }
+
+        # If all failed, bubble up the first error payload/text for clarity
+        try:
+            raise HTTPException(status_code=r.status_code, detail=r.json())
+        except Exception:
+            raise HTTPException(status_code=r.status_code, detail=r.text)
+
 # Routes
 @api_router.get("/")
 async def root():
@@ -167,37 +292,11 @@ async def chat(payload: ChatRequest):
 
     openai_messages = [{"role": "system", "content": system_prompt}] + [m.dict() for m in payload.messages]
 
-    body = {
-        "model": EMERGENT_LLM_MODEL,
-        "messages": openai_messages,
-        "temperature": payload.temperature or 0.3,
-        "max_tokens": payload.max_tokens or 400,
-        "stream": False
-    }
-
-    headers = {
-        "Authorization": f"Bearer {EMERGENT_LLM_KEY}",
-        "Content-Type": "application/json"
-    }
-
-    url = f"{EMERGENT_LLM_BASE_URL.rstrip('/')}/chat/completions"
-
     try:
-        async with httpx.AsyncClient(timeout=60) as client_http:
-            r = await client_http.post(url, headers=headers, json=body)
-            if r.status_code >= 400:
-                # try to surface clear error text
-                try:
-                    err_json = r.json()
-                    detail = err_json.get('error') or err_json
-                    raise HTTPException(status_code=r.status_code, detail=detail)
-                except Exception:
-                    raise HTTPException(status_code=r.status_code, detail=r.text)
-            data = r.json()
-            # OpenAI-compatible shape expected
-            message = data.get('choices', [{}])[0].get('message', {}).get('content', '')
-            model_used = data.get('model', EMERGENT_LLM_MODEL)
-            return ChatResponse(message=message, model=model_used, context_snippets=context_snippets)
+        data = await _emergent_chat_call(openai_messages, payload.temperature or 0.3, payload.max_tokens or 400)
+        message = data.get('choices', [{}])[0].get('message', {}).get('content', '')
+        model_used = data.get('model', EMERGENT_LLM_MODEL)
+        return ChatResponse(message=message, model=model_used, context_snippets=context_snippets)
     except HTTPException:
         raise
     except Exception as e:
