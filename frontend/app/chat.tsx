@@ -1,6 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { View, Text, StyleSheet, KeyboardAvoidingView, Platform, TextInput, TouchableOpacity, ScrollView, Keyboard, ActivityIndicator } from 'react-native';
-import * as Speech from 'expo-speech';
 
 const API_BASE = process.env.EXPO_PUBLIC_BACKEND_URL;
 
@@ -19,10 +18,17 @@ export default function ChatScreen() {
     scrollRef.current?.scrollToEnd({ animated: true });
   }, [messages]);
 
-  const speak = (text: string) => {
-    Speech.speak(text, {
-      rate: Platform.select({ ios: 0.5, android: 1.0, default: 1.0 }),
-    });
+  const speak = async (text: string) => {
+    try {
+      if (Platform.OS === 'web') return; // skip TTS on web
+      // dynamic import to avoid web bundling issues
+      const Speech = require('expo-speech');
+      Speech.speak(text, {
+        rate: Platform.select({ ios: 0.5, android: 1.0, default: 1.0 }),
+      });
+    } catch (e) {
+      // no-op if TTS unavailable
+    }
   };
 
   const send = async () => {
