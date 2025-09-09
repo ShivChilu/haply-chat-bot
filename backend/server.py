@@ -23,10 +23,10 @@ mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Emergent LLM config (OpenAI-compatible schema expected)
-EMERGENT_LLM_KEY = os.getenv("EMERGENT_LLM_KEY")
-EMERGENT_LLM_BASE_URL = os.getenv("EMERGENT_LLM_BASE_URL")  # e.g. https://<emergent-base>/openai/v1
-EMERGENT_LLM_MODEL = os.getenv("EMERGENT_LLM_MODEL", "gpt-4o-mini")
+# OpenAI-compatible config (using Groq now)
+LLM_KEY = os.getenv("EMERGENT_LLM_KEY")  # reuse env var slot
+LLM_BASE_URL = os.getenv("EMERGENT_LLM_BASE_URL")  # now points to Groq base
+LLM_MODEL = os.getenv("EMERGENT_LLM_MODEL", "llama-3.1-8b-instant")
 DEMO_MODE = os.getenv("DEMO_MODE", "0") == "1"
 
 # Create the main app without a prefix
@@ -99,118 +99,52 @@ async def _build_context(last_user_msg: str, k: int = 5) -> List[str]:
     scored.sort(key=lambda x: x[0], reverse=True)
     return [t for _, t in scored[:k]]
 
-async def _emergent_chat_call(messages: List[dict], temperature: float, max_tokens: int) -> dict:
-    """Try multiple OpenAI-compatible routes against Emergent base URL.
-    Order:
-    1) /chat/completions (OpenAI Chat Completions)
-    2) /responses (OpenAI Responses API shape)
-    3) /completions (legacy prompt-based)
-    Returns parsed JSON on success, raises HTTPException on failure.
-    """
-    if not EMERGENT_LLM_BASE_URL:
-        raise HTTPException(status_code=500, detail="EMERGENT_LLM_BASE_URL not configured on server")
+async def _openai_compat_chat(messages: List[dict], temperature: float, max_tokens: int) -> dict:
+    """Call OpenAI-compatible /chat/completions on Groq, retry alternative models if needed."""
+    if not LLM_BASE_URL:
+        raise HTTPException(status_code=500, detail="LLM base URL not configured on server")
 
     headers = {
-        "Authorization": f"Bearer {EMERGENT_LLM_KEY}",
+        "Authorization": f"Bearer {LLM_KEY}",
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
+    base = LLM_BASE_URL.rstrip('/')
 
-    base = EMERGENT_LLM_BASE_URL.rstrip('/')
+    candidate_models = [LLM_MODEL, "llama-3.1-8b-instant", "llama-3.1-70b-versatile", "mixtral-8x7b-32768"]
 
     async with httpx.AsyncClient(timeout=60) as client_http:
-        # 1) Chat Completions
-        body_chat = {
-            "model": EMERGENT_LLM_MODEL,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": False,
-        }
-        url_chat = f"{base}/chat/completions"
-        r = await client_http.post(url_chat, headers=headers, json=body_chat)
-        if r.status_code < 400:
-            try:
-                return r.json()
-            except Exception:
-                raise HTTPException(status_code=502, detail="Invalid JSON from LLM (chat/completions)")
-
-        # 2) Responses API
-        body_responses = {
-            "model": EMERGENT_LLM_MODEL,
-            "input": messages,
-            "temperature": temperature,
-            "max_output_tokens": max_tokens,
-            "stream": False,
-        }
-        url_resp = f"{base}/responses"
-        r2 = await client_http.post(url_resp, headers=headers, json=body_responses)
-        if r2.status_code < 400:
-            try:
-                data = r2.json()
-            except Exception:
-                raise HTTPException(status_code=502, detail="Invalid JSON from LLM (responses)")
-            # Try to normalize
-            msg_text = None
-            try:
-                outputs = data.get('output') or data.get('outputs')
-                if outputs and isinstance(outputs, list):
-                    content = outputs[0].get('content') if isinstance(outputs[0], dict) else None
-                    if content and isinstance(content, list):
-                        text_part = content[0].get('text') if isinstance(content[0], dict) else None
-                        if text_part and isinstance(text_part, dict):
-                            msg_text = text_part.get('value')
-            except Exception:
-                msg_text = None
-            data_normalized = {
-                "id": data.get('id', ''),
-                "object": "chat.completion",
-                "created": data.get('created', int(datetime.utcnow().timestamp())),
-                "model": data.get('model', EMERGENT_LLM_MODEL),
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": msg_text or ""}, "finish_reason": "stop"}
-                ],
+        # try candidate models until one works
+        last_err_text = None
+        for mdl in candidate_models:
+            body = {
+                "model": mdl,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": False,
             }
-            return data_normalized
-
-        # 3) Legacy completions with prompt
-        prompt = "\n".join([f"{m['role'].upper()}: {m['content']}" for m in messages])
-        url_comp = f"{base}/completions"
-        body_comp = {
-            "model": EMERGENT_LLM_MODEL,
-            "prompt": prompt,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": False,
-        }
-        r3 = await client_http.post(url_comp, headers=headers, json=body_comp)
-        if r3.status_code < 400:
-            try:
-                d3 = r3.json()
-            except Exception:
-                raise HTTPException(status_code=502, detail="Invalid JSON from LLM (completions)")
-            text = None
-            try:
-                choices = d3.get('choices', [])
-                if choices and isinstance(choices, list):
-                    text = choices[0].get('text')
-            except Exception:
-                text = None
-            return {
-                "id": d3.get('id', ''),
-                "object": "chat.completion",
-                "created": d3.get('created', int(datetime.utcnow().timestamp())),
-                "model": d3.get('model', EMERGENT_LLM_MODEL),
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": text or ""}, "finish_reason": "stop"}
-                ],
-            }
-
-        # Bubble up the first error payload for clarity
-        try:
-            raise HTTPException(status_code=r.status_code, detail=r.json())
-        except Exception:
-            raise HTTPException(status_code=r.status_code, detail=r.text)
+            url_chat = f"{base}/chat/completions"
+            r = await client_http.post(url_chat, headers=headers, json=body)
+            if r.status_code < 400:
+                try:
+                    return r.json()
+                except Exception:
+                    raise HTTPException(status_code=502, detail="Invalid JSON from LLM")
+            else:
+                try:
+                    j = r.json()
+                    last_err_text = j
+                    # If invalid model, continue loop
+                    if isinstance(j, dict):
+                        msg = j.get('error') or j.get('message') or str(j)
+                        if isinstance(msg, str) and ("model" in msg.lower() or "Invalid model" in msg):
+                            continue
+                except Exception:
+                    last_err_text = r.text
+                # For 404 route not found on groq, no point retrying different model (but continue loop anyway)
+        # if none worked
+        raise HTTPException(status_code=502, detail=last_err_text or "LLM request failed")
 
 # Routes
 @api_router.get("/")
@@ -259,8 +193,8 @@ async def ingest_doc(payload: IngestRequest):
 @api_router.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest):
     # Validate config
-    if not EMERGENT_LLM_KEY and not DEMO_MODE:
-        raise HTTPException(status_code=500, detail="EMERGENT_LLM_KEY not configured on server")
+    if not LLM_KEY and not DEMO_MODE:
+        raise HTTPException(status_code=500, detail="LLM key not configured on server")
 
     if not payload.messages:
         raise HTTPException(status_code=422, detail="messages cannot be empty")
@@ -279,30 +213,25 @@ async def chat(payload: ChatRequest):
 
     openai_messages = [{"role": "system", "content": system_prompt}] + [m.dict() for m in payload.messages]
 
-    # If DEMO_MODE, bypass external LLM
+    # DEMO_MODE off for real LLM now
     if DEMO_MODE:
         demo = "Here's what I found from your HOA docs:\n" + "\n".join([f"- {s}" for s in context_snippets[:3]])
         return ChatResponse(message=demo, model="demo-mode", context_snippets=context_snippets[:3])
 
-    # Else call Emergent
     try:
-        data = await _emergent_chat_call(openai_messages, payload.temperature or 0.3, payload.max_tokens or 400)
+        data = await _openai_compat_chat(openai_messages, payload.temperature or 0.3, payload.max_tokens or 400)
         message = data.get('choices', [{}])[0].get('message', {}).get('content', '')
-        model_used = data.get('model', EMERGENT_LLM_MODEL)
+        model_used = data.get('model', LLM_MODEL)
         if not message:
-            # Fallback to demo-like answer if model responded empty
             fallback = "Here's what I found from your HOA docs:\n" + "\n".join([f"- {s}" for s in context_snippets[:3]])
             return ChatResponse(message=fallback, model=model_used, context_snippets=context_snippets[:3])
         return ChatResponse(message=message, model=model_used, context_snippets=context_snippets)
     except HTTPException as he:
-        # Graceful fallback: serve demo answer instead of 500
-        demo = "(Demo fallback) Here's what I found from your HOA docs:\n" + "\n".join([f"- {s}" for s in context_snippets[:3]])
-        return ChatResponse(message=demo, model="demo-fallback", context_snippets=context_snippets[:3])
+        # show human readable error out to client side
+        raise he
     except Exception as e:
         LOGGER.exception("Chat failed")
-        # Last-resort fallback
-        demo = "(Demo fallback) Here's what I found from your HOA docs:\n" + "\n".join([f"- {s}" for s in context_snippets[:3]])
-        return ChatResponse(message=demo, model="demo-fallback", context_snippets=context_snippets[:3])
+        raise HTTPException(status_code=500, detail=str(e))
 
 # Include the router in the main app
 app.include_router(api_router)
@@ -326,9 +255,9 @@ logger = logging.getLogger(__name__)
 async def health():
     return {
         "ok": True,
-        "model": EMERGENT_LLM_MODEL,
-        "has_key": bool(EMERGENT_LLM_KEY),
-        "has_base": bool(EMERGENT_LLM_BASE_URL),
+        "model": LLM_MODEL,
+        "has_key": bool(LLM_KEY),
+        "has_base": bool(LLM_BASE_URL),
         "demo_mode": DEMO_MODE,
     }
 
