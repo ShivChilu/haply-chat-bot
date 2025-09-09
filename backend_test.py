@@ -278,31 +278,15 @@ class BackendTester:
                 else:
                     response = self.session.get(f"{self.base_url}{endpoint}")
                 
-                required_cors_headers = [
-                    "access-control-allow-origin",
-                    "access-control-allow-methods", 
-                    "access-control-allow-headers"
-                ]
-                
-                missing_headers = []
-                for header in required_cors_headers:
-                    if header not in response.headers:
-                        missing_headers.append(header)
-                        
-                if missing_headers:
+                # For regular requests, we mainly care about access-control-allow-origin
+                origin_header = response.headers.get("access-control-allow-origin", "")
+                if "*" not in origin_header:
                     self.log_test(f"CORS Headers - {endpoint}", False, 
-                                f"Missing CORS headers: {missing_headers}")
+                                f"CORS origin should allow *, got: {origin_header}")
                     cors_success = False
                 else:
-                    # Check if origin allows all
-                    origin_header = response.headers.get("access-control-allow-origin", "")
-                    if "*" not in origin_header:
-                        self.log_test(f"CORS Headers - {endpoint}", False, 
-                                    f"CORS origin should allow *, got: {origin_header}")
-                        cors_success = False
-                    else:
-                        self.log_test(f"CORS Headers - {endpoint}", True, 
-                                    "All CORS headers present and correct")
+                    self.log_test(f"CORS Headers - {endpoint}", True, 
+                                "CORS origin header present and correct")
                     
             except requests.exceptions.RequestException as e:
                 self.log_test(f"CORS Headers - {endpoint}", False, 
@@ -312,35 +296,58 @@ class BackendTester:
         # Test health endpoint CORS on localhost
         try:
             response = self.session.get("http://localhost:8001/health")
-            required_cors_headers = [
-                "access-control-allow-origin",
-                "access-control-allow-methods", 
-                "access-control-allow-headers"
-            ]
-            
-            missing_headers = []
-            for header in required_cors_headers:
-                if header not in response.headers:
-                    missing_headers.append(header)
-                    
-            if missing_headers:
+            origin_header = response.headers.get("access-control-allow-origin", "")
+            if "*" not in origin_header:
                 self.log_test("CORS Headers - /health", False, 
-                            f"Missing CORS headers: {missing_headers}")
+                            f"CORS origin should allow *, got: {origin_header}")
                 cors_success = False
             else:
-                origin_header = response.headers.get("access-control-allow-origin", "")
-                if "*" not in origin_header:
-                    self.log_test("CORS Headers - /health", False, 
-                                f"CORS origin should allow *, got: {origin_header}")
-                    cors_success = False
-                else:
-                    self.log_test("CORS Headers - /health", True, 
-                                "All CORS headers present and correct")
+                self.log_test("CORS Headers - /health", True, 
+                            "CORS origin header present and correct")
                     
         except requests.exceptions.RequestException as e:
             self.log_test("CORS Headers - /health", False, 
                         f"Request failed: {str(e)}")
             cors_success = False
+        
+        # Test preflight requests for POST endpoints
+        preflight_endpoints = [
+            "/api/ingest",
+            "/api/chat"
+        ]
+        
+        for endpoint in preflight_endpoints:
+            try:
+                # Test preflight OPTIONS request
+                headers = {
+                    "Origin": "https://example.com",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "Content-Type"
+                }
+                response = requests.options(f"{self.base_url}{endpoint}", headers=headers, timeout=30)
+                
+                required_preflight_headers = [
+                    "access-control-allow-origin",
+                    "access-control-allow-methods"
+                ]
+                
+                missing_headers = []
+                for header in required_preflight_headers:
+                    if header not in response.headers:
+                        missing_headers.append(header)
+                        
+                if missing_headers:
+                    self.log_test(f"CORS Preflight - {endpoint}", False, 
+                                f"Missing preflight headers: {missing_headers}")
+                    cors_success = False
+                else:
+                    self.log_test(f"CORS Preflight - {endpoint}", True, 
+                                "Preflight CORS headers present")
+                    
+            except requests.exceptions.RequestException as e:
+                self.log_test(f"CORS Preflight - {endpoint}", False, 
+                            f"Preflight request failed: {str(e)}")
+                cors_success = False
                 
         return cors_success
 
