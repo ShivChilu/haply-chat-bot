@@ -8,6 +8,21 @@ interface Message {
   content: string;
 }
 
+function toErrorMessage(err: any) {
+  if (!err) return 'Unknown error';
+  if (typeof err === 'string') return err;
+  if (err.detail) {
+    if (typeof err.detail === 'string') return err.detail;
+    try { return JSON.stringify(err.detail); } catch { return 'Request failed'; }
+  }
+  if (err.error) {
+    if (typeof err.error === 'string') return err.error;
+    try { return JSON.stringify(err.error); } catch { return 'Request failed'; }
+  }
+  if (err.message) return String(err.message);
+  try { return JSON.stringify(err); } catch { return 'Request failed'; }
+}
+
 export default function ChatScreen() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
@@ -18,17 +33,9 @@ export default function ChatScreen() {
     scrollRef.current?.scrollToEnd({ animated: true });
   }, [messages]);
 
-  const speak = async (text: string) => {
-    try {
-      if (Platform.OS === 'web') return; // skip TTS on web
-      // dynamic import to avoid web bundling issues
-      const Speech = require('expo-speech');
-      Speech.speak(text, {
-        rate: Platform.select({ ios: 0.5, android: 1.0, default: 1.0 }),
-      });
-    } catch (e) {
-      // no-op if TTS unavailable
-    }
+  const speak = async (_text: string) => {
+    // STT skipped per user request; TTS kept but currently disabled for simplicity
+    return;
   };
 
   const send = async () => {
@@ -46,16 +53,23 @@ export default function ChatScreen() {
         body: JSON.stringify({ messages: [userMsg], stream: false }),
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err?.detail || 'Chat failed');
+        // Try to extract a human-friendly error
+        let msg = 'Chat failed';
+        try {
+          const j = await res.json();
+          msg = toErrorMessage(j);
+        } catch {
+          try { msg = await res.text(); } catch { msg = 'Chat failed'; }
+        }
+        throw new Error(msg);
       }
       const data = await res.json();
-      const bot: Message = { role: 'assistant', content: data.message };
+      const assistant = data?.message ?? data?.choices?.[0]?.message?.content ?? '';
+      const bot: Message = { role: 'assistant', content: assistant || 'No response' };
       setMessages((prev) => [...prev, bot]);
-      // TTS
-      speak(data.message);
+      await speak(bot.content);
     } catch (e: any) {
-      const msg = e?.message || 'Something went wrong';
+      const msg = toErrorMessage(e);
       setMessages((prev) => [...prev, { role: 'assistant', content: `Error: ${msg}` }]);
     } finally {
       setLoading(false);
@@ -97,6 +111,7 @@ export default function ChatScreen() {
             placeholder="Type your message"
             placeholderTextColor="#9ca3af"
             multiline
+            onSubmitEditing={() => { /* keep newline in multiline; no send on enter */ }}
           />
           <TouchableOpacity style={styles.sendBtn} onPress={send}>
             <Text style={styles.sendText}>Send</Text>

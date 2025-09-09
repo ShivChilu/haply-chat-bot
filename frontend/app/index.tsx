@@ -1,22 +1,9 @@
 import React, { useMemo } from "react";
-import { Text, View, StyleSheet, ScrollView, Image, TouchableOpacity, Platform } from "react-native";
+import { Text, View, StyleSheet, ScrollView, Image, TouchableOpacity } from "react-native";
 import { useRouter } from "expo-router";
-
-const EXPO_PUBLIC_BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL;
 
 export default function Index() {
   const router = useRouter();
-
-  const sections = useMemo(() => ([
-    {
-      title: "Your Trusted Partner for Home & HOA Services.",
-      subtitle: "From repairs to upgrades — get everything your home needs, without the hassle.",
-      ctas: [
-        { label: "Explore Exclusive Deals", action: () => {} },
-        { label: "Book A Demo", action: () => router.push("/chat") },
-      ],
-    },
-  ]), [router]);
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
@@ -34,6 +21,13 @@ export default function Index() {
           </TouchableOpacity>
         </View>
         <Image source={require("../assets/images/app-image.png")} style={styles.heroImage} />
+      </View>
+
+      <View style={styles.imageGrid}>
+        <Image source={require('../assets/images/react-logo.png')} style={styles.gridImg} />
+        <Image source={require('../assets/images/react-logo@2x.png')} style={styles.gridImg} />
+        <Image source={require('../assets/images/react-logo@3x.png')} style={styles.gridImg} />
+        <Image source={require('../assets/images/adaptive-icon.png')} style={styles.gridImg} />
       </View>
 
       <View style={styles.section}>
@@ -66,17 +60,16 @@ export default function Index() {
         ))}
       </View>
 
-      <View style={styles.section}>
-        <Text style={styles.sectionHeader}>Explore Haply's Powerful Features!</Text>
-        {[
-          "AI-Powered HOA Bot",
-          "Community Rentals & Sharing Economy",
-          "Seamless Board Access",
-          "HOA-Tailored Home Services",
+      <View style={styles.featureGrid}>
+        {[ 
+          { title: 'AI-Powered HOA Bot', img: require('../assets/images/icon.png') },
+          { title: 'Community Rentals & Sharing', img: require('../assets/images/partial-react-logo.png') },
+          { title: 'Seamless Board Access', img: require('../assets/images/favicon.png') },
+          { title: 'HOA-Tailored Home Services', img: require('../assets/images/splash-image.png') },
         ].map((f) => (
-          <View key={f} style={styles.bulletRow}>
-            <View style={styles.bulletDot} />
-            <Text style={styles.paragraph}>{f}</Text>
+          <View key={f.title} style={styles.featureCard}>
+            <Image source={f.img} style={styles.featureImg} />
+            <Text style={styles.featureText}>{f.title}</Text>
           </View>
         ))}
       </View>
@@ -112,6 +105,10 @@ const styles = StyleSheet.create({
   metricCard: { flex: 1, backgroundColor: '#111827', marginHorizontal: 4, borderRadius: 12, padding: 12, alignItems: 'center' },
   metricNumber: { color: '#7C5CFF', fontSize: 20, fontWeight: '800' },
   metricLabel: { color: '#cfd3d8', fontSize: 12 },
-  bulletRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 8, marginBottom: 6 },
-  bulletDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: '#7C5CFF', marginTop: 6 },
+  imageGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12, justifyContent: 'center' },
+  gridImg: { width: 80, height: 80, resizeMode: 'contain', backgroundColor: '#0c0c0c', borderRadius: 8 },
+  featureGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 16, justifyContent: 'space-between' },
+  featureCard: { width: '48%', backgroundColor: '#111827', borderRadius: 12, padding: 12, alignItems: 'center' },
+  featureImg: { width: 64, height: 64, resizeMode: 'contain', marginBottom: 8 },
+  featureText: { color: '#e5e7eb', fontSize: 14, textAlign: 'center' },
 });

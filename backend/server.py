@@ -6,7 +6,7 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field
-from typing import List, Optional, Dict, Any
+from typing import List, Optional
 import uuid
 from datetime import datetime
 import httpx
@@ -23,13 +23,10 @@ mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# OpenAI / Emergent LLM config
+# Emergent LLM config (OpenAI-compatible schema expected)
 EMERGENT_LLM_KEY = os.getenv("EMERGENT_LLM_KEY")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-OPENAI_API_BASE = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
-if not EMERGENT_LLM_KEY:
-    # Do not crash app, but log error. Some environments inject key at runtime.
-    print("[WARN] EMERGENT_LLM_KEY is not set. /api/chat will fail until provided.")
+EMERGENT_LLM_BASE_URL = os.getenv("EMERGENT_LLM_BASE_URL")  # e.g. https://<emergent-base>/v1
+EMERGENT_LLM_MODEL = os.getenv("EMERGENT_LLM_MODEL", "gpt-4o-mini")
 
 # Create the main app without a prefix
 app = FastAPI()
@@ -147,8 +144,11 @@ async def ingest_doc(payload: IngestRequest):
 
 @api_router.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest):
+    # Validate config
     if not EMERGENT_LLM_KEY:
         raise HTTPException(status_code=500, detail="EMERGENT_LLM_KEY not configured on server")
+    if not EMERGENT_LLM_BASE_URL:
+        raise HTTPException(status_code=500, detail="EMERGENT_LLM_BASE_URL not configured on server")
 
     if not payload.messages:
         raise HTTPException(status_code=422, detail="messages cannot be empty")
@@ -168,7 +168,7 @@ async def chat(payload: ChatRequest):
     openai_messages = [{"role": "system", "content": system_prompt}] + [m.dict() for m in payload.messages]
 
     body = {
-        "model": OPENAI_MODEL,
+        "model": EMERGENT_LLM_MODEL,
         "messages": openai_messages,
         "temperature": payload.temperature or 0.3,
         "max_tokens": payload.max_tokens or 400,
@@ -180,20 +180,23 @@ async def chat(payload: ChatRequest):
         "Content-Type": "application/json"
     }
 
-    url = f"{OPENAI_API_BASE}/chat/completions"
+    url = f"{EMERGENT_LLM_BASE_URL.rstrip('/')}/chat/completions"
 
     try:
         async with httpx.AsyncClient(timeout=60) as client_http:
             r = await client_http.post(url, headers=headers, json=body)
             if r.status_code >= 400:
+                # try to surface clear error text
                 try:
-                    err = r.json()
+                    err_json = r.json()
+                    detail = err_json.get('error') or err_json
+                    raise HTTPException(status_code=r.status_code, detail=detail)
                 except Exception:
-                    err = {"error": r.text}
-                raise HTTPException(status_code=500, detail=err)
+                    raise HTTPException(status_code=r.status_code, detail=r.text)
             data = r.json()
+            # OpenAI-compatible shape expected
             message = data.get('choices', [{}])[0].get('message', {}).get('content', '')
-            model_used = data.get('model', OPENAI_MODEL)
+            model_used = data.get('model', EMERGENT_LLM_MODEL)
             return ChatResponse(message=message, model=model_used, context_snippets=context_snippets)
     except HTTPException:
         raise
@@ -221,7 +224,7 @@ logger = logging.getLogger(__name__)
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "model": OPENAI_MODEL, "has_key": bool(EMERGENT_LLM_KEY)}
+    return {"ok": True, "model": EMERGENT_LLM_MODEL, "has_key": bool(EMERGENT_LLM_KEY), "has_base": bool(EMERGENT_LLM_BASE_URL)}
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
