@@ -19,6 +19,8 @@ class BackendTester:
         self.base_url = BACKEND_BASE_URL
         self.session = requests.Session()
         self.session.timeout = 30
+        # Add Origin header to simulate browser requests for CORS testing
+        self.session.headers.update({"Origin": "https://example.com"})
         self.test_results = []
         
     def log_test(self, test_name: str, success: bool, details: str, response_data: Optional[Dict] = None):
